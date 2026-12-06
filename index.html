@@ -3905,6 +3905,29 @@
             }
         }
 
+        // 時給は勤務実績とは別に、通常・仕込みごとに記憶する
+        function rememberPayrollWage(inputId, storageKey) {
+            const input = document.getElementById(inputId);
+            const isValidWage = (value) => Number.isSafeInteger(value) && value > 0;
+            try {
+                const savedWage = Number(localStorage.getItem(storageKey));
+                if (isValidWage(savedWage)) input.value = String(savedWage);
+            } catch (error) {
+                console.warn('時給の読み込みに失敗しました:', error);
+            }
+            input.addEventListener('input', () => {
+                const wage = input.valueAsNumber;
+                if (isValidWage(wage)) {
+                    try {
+                        localStorage.setItem(storageKey, String(wage));
+                    } catch (error) {
+                        console.warn('時給の保存に失敗しました:', error);
+                    }
+                }
+                generatePayroll(false);
+            });
+        }
+
         // 初期化
         loadData();
         initYearSelect();
@@ -3924,8 +3947,8 @@
         document.getElementById('payrollMonth').addEventListener('change', () => generatePayroll(false));
         document.getElementById('payrollPeriod').addEventListener('change', () => generatePayroll(false));
         document.getElementById('payrollWorkType').addEventListener('change', () => generatePayroll(false));
-        document.getElementById('hourlyWage').addEventListener('input', () => generatePayroll(false));
-        document.getElementById('prepHourlyWage').addEventListener('input', () => generatePayroll(false));
+        rememberPayrollWage('hourlyWage', 'yakitoriPayrollHourlyWageV1');
+        rememberPayrollWage('prepHourlyWage', 'yakitoriPayrollPrepHourlyWageV1');
         document.getElementById('actualYear').addEventListener('change', displayActuals);
         document.getElementById('actualMonth').addEventListener('change', displayActuals);
         document.getElementById('actualWorkType').addEventListener('change', () => {
