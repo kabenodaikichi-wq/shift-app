@@ -2764,7 +2764,7 @@
 
             const holidays = getHolidayDates();
 
-            const reqTotal = parseInt(document.getElementById('reqTotal').value) || 6;
+            const reqTotal = Math.max(1, parseInt(document.getElementById('reqTotal').value, 10) || 6);
 
             let startDay, endDay;
             if (period === 'first') {
@@ -2777,72 +2777,48 @@
                 endDay = new Date(year, month + 1, 0).getDate();
             }
 
-            const newShifts = [];
-            const staffWorkCount = {};
-            const warnings = [];
-            
-            targetStaff.forEach(s => { staffWorkCount[s.id] = 0; });
-
-            let currentWeekKey = null;
-
+            const startDate = toDateStr(year, month, startDay);
+            const endDate = toDateStr(year, month, endDay);
+            const inTarget = sh => (sh.workType || 'service') === workType &&
+                sh.date >= startDate && sh.date <= endDate;
+            const retained = shifts.filter(sh => !inTarget(sh));
+            const openDates = [];
             for (let day = startDay; day <= endDay; day++) {
-                const dateStr = toDateStr(year, month, day);
+                const date = toDateStr(year, month, day);
+                if (!isClosedDay(date)) openDates.push(date);
+            }
 
-                // 月曜は定休 → スキップ
-                if (isClosedDay(dateStr)) continue;
-
-                // 週が変わったら週勤務カウントをリセット
-                const weekKey = getWeekKey(dateStr);
-                if (weekKey !== currentWeekKey) {
-                    currentWeekKey = weekKey;
-                    targetStaff.forEach(s => { staffWorkCount[s.id] = 0; });
-                }
-
-                const hours = getShiftHoursForWorkType(dateStr, holidays, workType);
-
-                const availableStaff = targetStaff.filter(s =>
-                    isStaffAvailable(s, dateStr) &&
-                    staffWorkCount[s.id] < s.maxDaysPerWeek
-                );
-
-                const assigned = assignStaff(availableStaff, reqTotal, staffWorkCount);
-                assigned.forEach(s => {
+            const { days, monthCounts } = buildBalancedShiftPlan(
+                targetStaff, openDates, reqTotal, retained, workType, year, month
+            );
+            const newShifts = [];
+            const warnings = [];
+            for (const { date, assigned } of days) {
+                const hours = getShiftHoursForWorkType(date, holidays, workType);
+                for (const s of assigned) {
                     newShifts.push({
                         id: Date.now() + Math.random(),
                         staffId: s.id,
                         staffName: s.name,
                         workType,
-                        date: dateStr,
+                        date,
                         start: hours.start,
                         end: hours.end
                     });
-                });
-
-                // 人数不足の警告
+                }
                 if (assigned.length < reqTotal) {
-                    warnings.push(`${formatDate(dateStr)}: ${assigned.length}/${reqTotal}人`);
+                    warnings.push(`${formatDate(date)}: ${assigned.length}/${reqTotal}人`);
                 }
             }
 
-            const existingPlanCount = shifts.filter(sh => {
-                const [sy, sm, sd] = sh.date.split('-').map(Number);
-                const shMonth = sm - 1;
-                return sy === year && shMonth === month && sd >= startDay && sd <= endDay && (sh.workType || 'service') === workType;
-            }).length;
+            const existingPlanCount = shifts.length - retained.length;
             const periodText = period === 'first' ? '前半' : period === 'second' ? '後半' : '全体';
             if (!confirm(`${year}年${month + 1}月${periodText}の${getWorkTypeLabel(workType)}予定シフトを再生成します。\n置き換え対象の予定: ${existingPlanCount}件\n新規作成予定: ${newShifts.length}件\n勤務実績には触れません。続行しますか？`)) {
                 return;
             }
 
-            // 既存のシフトをその期間だけ削除して新しいものを追加
-            shifts = shifts.filter(sh => {
-                const [sy, sm, sd] = sh.date.split('-').map(Number);
-                const shDay = sd;
-                const shMonth = sm - 1;
-                return !(sy === year && shMonth === month && shDay >= startDay && shDay <= endDay && (sh.workType || 'service') === workType);
-            });
-
-            shifts.push(...newShifts);
+            // 確認後に、選択した期間・区分の予定だけを置き換える
+            shifts = [...retained, ...newShifts];
             saveData();
 
             let warningHTML = '';
@@ -2859,9 +2835,12 @@
                 <div class="alert alert-info">
                     <strong>✅ シフト生成完了!</strong><br>
                     ${year}年${month + 1}月${periodText}（${startDay}日〜${endDay}日）の${getWorkTypeLabel(workType)}シフトを${newShifts.length}件作成しました。<br>
-                    ※月曜日（定休日）は自動的にスキップされています。
+                    ※月曜日（定休日）は自動的にスキップされています。<br>
+                    <span id="autoShiftMonthCounts"></span>
                 </div>
                 ${warningHTML}`;
+            document.getElementById('autoShiftMonthCounts').textContent =
+                '月内の予定回数: ' + targetStaff.map(s => `${s.name} ${monthCounts.get(String(s.id))}回`).join('、');
 
             displayShifts();
             displayShiftTable();
@@ -2875,34 +2854,85 @@
             return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
         }
 
-        // スタッフをシフトに割り当て
-        // 優先順位: 1.曜日固定 → 2.日付指定 → 3.いつでもOK
-        // 同優先度内では週勤務数が少ない人を優先（均等化）
-        function assignStaff(availableStaff, required, workCount) {
-            // 優先度グループに分類
-            const group1 = availableStaff.filter(s => s.availabilityType === 'weekday');
-            const group2 = availableStaff.filter(s => s.availabilityType === 'specific');
-            const group3 = availableStaff.filter(s => s.availabilityType === 'flexible');
+        // 曜日固定 → 日付指定 → いつでもOK の優先順位を保ち、同じ区分内で月の回数を均す。
+        function buildBalancedShiftPlan(targetStaff, dates, required, retained, workType, year, month) {
+            const id = s => String(s.id);
+            const priority = { weekday: 0, specific: 1, flexible: 2 };
+            const monthPrefix = toDateStr(year, month, 1).slice(0, 7);
+            const monthCounts = new Map(targetStaff.map(s => [id(s), 0]));
+            const weekCounts = new Map();
+            const weekCountFor = date => {
+                const key = getWeekKey(date);
+                if (!weekCounts.has(key)) weekCounts.set(key, new Map());
+                return weekCounts.get(key);
+            };
+            const count = (counts, key) => counts.get(key) || 0;
+            const add = (counts, key, delta) => counts.set(key, count(counts, key) + delta);
+            const recordedDays = new Map();
+            for (const sh of retained) {
+                const key = String(sh.staffId);
+                if ((sh.workType || 'service') !== workType || !monthCounts.has(key)) continue;
+                if (!recordedDays.has(key)) recordedDays.set(key, new Set());
+                if (recordedDays.get(key).has(sh.date)) continue;
+                recordedDays.get(key).add(sh.date);
+                if (sh.date.startsWith(monthPrefix + '-')) add(monthCounts, key, 1);
+                add(weekCountFor(sh.date), key, 1);
+            }
 
-            // 各グループ内で勤務日数が少ない順にソート
-            const sortByCount = arr => [...arr].sort((a, b) => workCount[a.id] - workCount[b.id]);
+            // 同数なら月ごとに先頭をずらし、登録順でいつも同じ人が先にならないようにする。
+            const rotation = (year * 12 + month) % targetStaff.length;
+            const rank = new Map(targetStaff.map((s, i) =>
+                [id(s), (i - rotation + targetStaff.length) % targetStaff.length]
+            ));
+            const days = dates.map(date => {
+                const weekly = weekCountFor(date);
+                const candidates = targetStaff.filter(s =>
+                    Object.prototype.hasOwnProperty.call(priority, s.availabilityType) &&
+                    isStaffAvailable(s, date)
+                );
+                const assigned = candidates.filter(s => count(weekly, id(s)) < s.maxDaysPerWeek)
+                    .sort((a, b) =>
+                        priority[a.availabilityType] - priority[b.availabilityType] ||
+                        count(weekly, id(a)) - count(weekly, id(b)) ||
+                        count(monthCounts, id(a)) - count(monthCounts, id(b)) ||
+                        rank.get(id(a)) - rank.get(id(b))
+                    ).slice(0, required);
+                for (const s of assigned) {
+                    add(weekly, id(s), 1);
+                    add(monthCounts, id(s), 1);
+                }
+                return { date, candidates, assigned };
+            });
 
-            const assigned = [];
-            const addFrom = (group) => {
-                for (const s of sortByCount(group)) {
-                    if (assigned.length >= required) break;
-                    if (!assigned.includes(s)) {
-                        assigned.push(s);
+            // 人数と希望条件を崩さず、2回以上差がある交代だけ行う。
+            // 各交代で月内回数の二乗和が減るため、同じ割り当てに戻らない。
+            let changed;
+            do {
+                changed = false;
+                for (const { date, candidates, assigned } of days) {
+                    const weekly = weekCountFor(date);
+                    for (let i = 0; i < assigned.length; i++) {
+                        const from = assigned[i];
+                        const to = candidates
+                            .filter(s => s.availabilityType === from.availabilityType &&
+                                !assigned.includes(s) &&
+                                count(weekly, id(s)) < s.maxDaysPerWeek &&
+                                count(monthCounts, id(from)) - count(monthCounts, id(s)) >= 2)
+                            .sort((a, b) => count(monthCounts, id(a)) - count(monthCounts, id(b)) ||
+                                count(weekly, id(a)) - count(weekly, id(b)) ||
+                                rank.get(id(a)) - rank.get(id(b)))[0];
+                        if (!to) continue;
+                        assigned[i] = to;
+                        add(weekly, id(from), -1);
+                        add(weekly, id(to), 1);
+                        add(monthCounts, id(from), -1);
+                        add(monthCounts, id(to), 1);
+                        changed = true;
                     }
                 }
-            };
+            } while (changed);
 
-            addFrom(group1); // 曜日固定を先に埋める
-            addFrom(group2); // 次に日付指定
-            addFrom(group3); // 最後にいつでもOK
-
-            assigned.forEach(s => { workCount[s.id]++; });
-            return assigned;
+            return { days, monthCounts };
         }
 
         // 選択期間のシフトクリア
