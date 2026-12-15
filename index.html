@@ -1028,6 +1028,18 @@
             <!-- 自動シフト作成タブ -->
             <div id="auto" class="tab-content">
                 <h2 style="margin-bottom: 20px; color: #333;">自動シフト作成</h2>
+                <details class="alert alert-info" id="shopDaySettings" style="margin-bottom:16px;">
+                    <summary style="cursor:pointer;font-weight:bold;">営業日・店休の設定</summary>
+                    <p style="margin:10px 0;">通常は月曜定休です。日付を指定して変更できます。通常・仕込みの予定に共通で、勤務実績・給与には影響しません。</p>
+                    <div class="form-group"><label for="shopDayStart">日付（開始）</label><input type="date" id="shopDayStart"></div>
+                    <div class="form-group"><label for="shopDayEnd">終了日（連続する場合のみ）</label><input type="date" id="shopDayEnd"></div>
+                    <div class="form-group"><label for="shopDayMode">設定</label><select id="shopDayMode">
+                        <option value="open">特別営業</option><option value="closed">臨時休業</option><option value="default">通常に戻す</option>
+                    </select></div>
+                    <button type="button" class="btn btn-primary" onclick="saveShopDaySetting()">営業日設定を保存</button>
+                    <p id="shopDayStatus" role="status" style="margin:8px 0;"></p>
+                    <div id="shopDayList"></div>
+                </details>
 
                 <div class="alert alert-info">
                     <strong>📋 シフト作成の優先順位:</strong><br>
@@ -1359,7 +1371,7 @@
                 <h2 style="margin-bottom: 20px; color: #333;">バックアップ</h2>
                 <div class="alert alert-warning">
                     <strong>端末故障・ブラウザデータ消去への備え:</strong><br>
-                    スタッフ、予定シフト、勤務実績、締め情報、履歴をJSONで書き出せます。月締め後は必ず外部保存してください。
+                    スタッフ、予定シフト、勤務実績、締め情報、営業日設定、履歴をJSONで書き出せます。月締め後は必ず外部保存してください。
                 </div>
                 <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:20px;">
                     <button class="btn btn-primary" onclick="exportBackup()">バックアップを書き出す</button>
@@ -1397,6 +1409,8 @@
         let currentViewPeriod = 'first'; // 'first' or 'second'
         let currentViewWorkType = 'service';
         let holidayNames = {};
+        let shopDayOverrides = {};
+        const shopDayStorageKey = "yakitoriShopDayOverridesV1";
         
         // カレンダー用の一時データ
         let tempAvailableDates = [];
@@ -1460,6 +1474,13 @@
                     console.error('履歴データの読み込みに失敗しました:', error);
                     actualHistory = [];
                 }
+            }
+
+            try {
+                shopDayOverrides = normalizeShopDayOverrides(JSON.parse(localStorage.getItem(shopDayStorageKey) || "{}"));
+            } catch (error) {
+                shopDayOverrides = {};
+                console.warn("営業日設定を読み込めませんでした:", error);
             }
 
             staff.forEach(s => {
@@ -1640,7 +1661,7 @@
                             <div class="legend-box ${type === 'available' ? 'available' : 'blocked'}"></div>
                             <span>${type === 'available' ? '勤務可能' : '入れない日'}</span>
                         </div>
-                        <div class="legend-item" style="color:#c62828; font-size:12px;">🔴 定休日（月曜）は選択不可</div>
+                        <div class="legend-item" style="color:#c62828; font-size:12px;">🔴 休業日は選択不可</div>
                     </div>
                     <div class="calendar-grid">
                         <div class="calendar-day-header">日</div>
@@ -1660,25 +1681,24 @@
             // 今月の日付
             for (let date = 1; date <= lastDate; date++) {
                 const dateStr = toDateStr(year, month, date);
-                const dow = new Date(year, month, date).getDay();
-                const isMonday = dow === 1;
+                const closedDay = isClosedDay(dateStr);
                 const isToday = dateStr === todayStr;
                 const isSelected = selectedDates.includes(dateStr);
                 
                 let classes = 'calendar-day';
                 let style = '';
-                if (isMonday) {
+                if (closedDay) {
                     classes += ' disabled';
                     style = 'style="background:#f8d7da; color:#c62828; cursor:not-allowed; border-color:#f5c6cb;"';
                 } else if (isToday) {
                     classes += ' today';
                 }
-                if (isSelected && !isMonday) {
+                if (isSelected && !closedDay) {
                     classes += type === 'available' ? ' available' : ' blocked';
                 }
                 
-                const onclick = isMonday ? '' : `onclick="toggleDate('${containerId}', '${dateStr}')"`;
-                html += `<div class="${classes}" ${style} ${onclick}>${date}${isMonday ? '<br><small style="font-size:9px;">定休</small>' : ''}</div>`;
+                const onclick = closedDay ? '' : `onclick="toggleDate('${containerId}', '${dateStr}')"`;
+                html += `<div class="${classes}" ${style} ${onclick}>${date}${shopDayLabel(dateStr) ? '<br><small style="font-size:9px;">' + shopDayLabel(dateStr) + '</small>' : ''}</div>`;
             }
             
             // 次月の日付（グリッドを埋める）
@@ -1930,9 +1950,9 @@
 
                 <!-- 曜日指定セクション -->
                 <div id="editWeekdaySection" class="conditional-section" style="display:none;">
-                    <div class="section-title">勤務可能曜日（月曜は定休のため選択不可）</div>
+                    <div class="section-title">勤務可能曜日（月曜は特別営業日のみ）</div>
                     <div class="checkbox-group">
-                        ${[0,2,3,4,5,6].map(i => `
+                        ${[0,1,2,3,4,5,6].map(i => `
                             <div class="checkbox-item">
                                 <input type="checkbox" id="editDay${i}" value="${i}" ${checkedDays.includes(i) ? 'checked' : ''}>
                                 <label for="editDay${i}">${dayLabels[i]}</label>
@@ -2048,22 +2068,21 @@
 
             for (let date = 1; date <= lastDate; date++) {
                 const dateStr  = toDateStr(year, month, date);
-                const dow      = new Date(year, month, date).getDay();
-                const isMonday = dow === 1;
+                const closedDay = isClosedDay(dateStr);
                 const isToday  = dateStr === todayStr;
                 const isSel    = selectedDates.includes(dateStr);
 
                 let cls   = 'calendar-day';
                 let style = '';
-                if (isMonday) {
+                if (closedDay) {
                     cls   += ' disabled';
                     style  = 'style="background:#f8d7da;color:#c62828;cursor:not-allowed;border-color:#f5c6cb;"';
                 } else {
                     if (isToday) cls += ' today';
                     if (isSel)   cls += ` ${colorClass}`;
                 }
-                const onclick = isMonday ? '' : `onclick="${toggleFn}('${dateStr}')"`;
-                html += `<div class="${cls}" ${style} ${onclick}>${date}${isMonday ? '<br><small style="font-size:9px;">定休</small>' : ''}</div>`;
+                const onclick = closedDay ? '' : `onclick="${toggleFn}('${dateStr}')"`;
+                html += `<div class="${cls}" ${style} ${onclick}>${date}${shopDayLabel(dateStr) ? '<br><small style="font-size:9px;">' + shopDayLabel(dateStr) + '</small>' : ''}</div>`;
             }
 
             const total = Math.ceil((firstDayOfWeek + lastDate) / 7) * 7;
@@ -2115,7 +2134,7 @@
             let specificDates  = [];
 
             if (availType === 'weekday') {
-                [0,2,3,4,5,6].forEach(i => {
+                [0,1,2,3,4,5,6].forEach(i => {
                     if (document.getElementById(`editDay${i}`)?.checked) availableDays.push(i);
                 });
                 if (availableDays.length === 0) { alert('勤務可能曜日を1つ以上選択してください'); return; }
@@ -2280,9 +2299,103 @@
             return `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         }
 
-        // 月曜定休かどうか
+        function isValidShopDate(value) {
+            if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+            const d = localDate(value);
+            return toDateStr(d.getFullYear(), d.getMonth(), d.getDate()) === value;
+        }
+
+        function normalizeShopDayOverrides(value) {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+            return Object.fromEntries(Object.entries(value).filter(([date, mode]) =>
+                isValidShopDate(date) && (mode === 'open' || mode === 'closed')));
+        }
+
         function isClosedDay(dateStr) {
-            return getDayOfWeek(dateStr) === 1; // 1 = 月曜
+            const mode = shopDayOverrides[dateStr];
+            return mode === 'closed' || (mode !== 'open' && getDayOfWeek(dateStr) === 1);
+        }
+
+        function shopDayLabel(dateStr) {
+            return shopDayOverrides[dateStr] === 'open' ? '特別営業' :
+                shopDayOverrides[dateStr] === 'closed' ? '臨時休業' :
+                isClosedDay(dateStr) ? '定休日' : '';
+        }
+
+        function persistShopDayOverrides(next) {
+            const status = document.getElementById('shopDayStatus');
+            try {
+                localStorage.setItem(shopDayStorageKey, JSON.stringify(next));
+            } catch (error) {
+                status.textContent = '保存できませんでした。ブラウザの保存設定を確認してください。';
+                return;
+            }
+            shopDayOverrides = next;
+            status.textContent = '保存しました。登録済みの予定と勤務実績は変更していません。';
+            refreshShopDayViews();
+        }
+
+        function saveShopDaySetting() {
+            const start = document.getElementById('shopDayStart').value;
+            const end = document.getElementById('shopDayEnd').value || start;
+            const mode = document.getElementById('shopDayMode').value;
+            const status = document.getElementById('shopDayStatus');
+            if (!isValidShopDate(start) || !isValidShopDate(end) || end < start) {
+                status.textContent = '開始日と終了日を確認してください。';
+                return;
+            }
+            const dates = [];
+            for (const d = localDate(start); dates.length < 367; d.setDate(d.getDate() + 1)) {
+                const date = toDateStr(d.getFullYear(), d.getMonth(), d.getDate());
+                if (date > end) break;
+                dates.push(date);
+            }
+            if (dates.length > 366 || dates[dates.length - 1] !== end) {
+                status.textContent = '一度に設定できるのは366日までです。';
+                return;
+            }
+            const next = { ...shopDayOverrides };
+            for (const date of dates) {
+                if (mode === 'open' || mode === 'closed') next[date] = mode;
+                else delete next[date];
+            }
+            persistShopDayOverrides(next);
+        }
+
+        function renderShopDaySettings() {
+            const list = document.getElementById('shopDayList');
+            list.replaceChildren();
+            const entries = Object.keys(shopDayOverrides).sort();
+            if (!entries.length) {
+                list.textContent = '例外の設定はありません。';
+                return;
+            }
+            for (const date of entries) {
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 0';
+                const label = document.createElement('span');
+                label.textContent = formatDateForHolidayInput(date) + ' ' + shopDayLabel(date);
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-secondary btn-small';
+                button.textContent = '通常に戻す';
+                button.setAttribute('aria-label', formatDateForHolidayInput(date) + 'を通常に戻す');
+                button.addEventListener('click', () => {
+                    const next = { ...shopDayOverrides };
+                    delete next[date];
+                    persistShopDayOverrides(next);
+                });
+                row.append(label, button);
+                list.append(row);
+            }
+        }
+
+        function refreshShopDayViews() {
+            renderShopDaySettings();
+            renderCalendar('availableCalendar', availableCalendarMonth, tempAvailableDates, 'available');
+            renderCalendar('blockedCalendar', blockedCalendarMonth, tempBlockedDates, 'blocked');
+            displayShiftTable();
+            document.getElementById('autoShiftResult').replaceChildren();
         }
 
         // 特定の日にスタッフが勤務可能かチェック
@@ -2682,7 +2795,8 @@
                 actualShifts,
                 payrollClosures,
                 actualHistory,
-                holidayNames
+                holidayNames,
+                shopDayOverrides
             };
             const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
@@ -2719,8 +2833,12 @@
                     payrollClosures = data.payrollClosures || [];
                     actualHistory = data.actualHistory || [];
                     holidayNames = data.holidayNames || {};
+                    if (Object.prototype.hasOwnProperty.call(data, "shopDayOverrides")) {
+                        localStorage.setItem(shopDayStorageKey, JSON.stringify(normalizeShopDayOverrides(data.shopDayOverrides)));
+                    }
                     saveData();
                     loadData();
+                    refreshShopDayViews();
                     displayStaff();
                     updateStaffSelect();
                     updateActualStaffSelect();
@@ -2835,7 +2953,7 @@
                 <div class="alert alert-info">
                     <strong>✅ シフト生成完了!</strong><br>
                     ${year}年${month + 1}月${periodText}（${startDay}日〜${endDay}日）の${getWorkTypeLabel(workType)}シフトを${newShifts.length}件作成しました。<br>
-                    ※月曜日（定休日）は自動的にスキップされています。<br>
+                    ※通常の定休日と設定した臨時休業日は対象外です。<br>
                     <span id="autoShiftMonthCounts"></span>
                 </div>
                 ${warningHTML}`;
@@ -3018,7 +3136,7 @@
 
             // 月曜（定休日）チェック
             if (isClosedDay(date)) {
-                alert('月曜日は定休日です。');
+                alert(shopDayLabel(date) + 'のため、予定を追加できません。');
                 return;
             }
 
@@ -3414,8 +3532,7 @@
 
             for (let day = startDay; day <= endDay; day++) {
                 const dateStr = toDateStr(year, month, day);
-                const dow = getDayOfWeek(dateStr);
-                if (dow === 1) continue; // 月曜は定休
+                if (isClosedDay(dateStr)) continue;
 
                 viewStaff.forEach(s => {
                     const sh = shifts.find(sh => sh.staffId === s.id && sh.date === dateStr && (sh.workType || 'service') === currentViewWorkType);
@@ -3428,7 +3545,7 @@
             let html = `
                 <div style="margin-bottom:8px; font-size:12px; color:#666; display:flex; gap:16px; flex-wrap:wrap;">
                     <span>${getWorkTypeLabel(currentViewWorkType)}シフト</span>
-                    <span>🔴 定休日（月）</span>
+                    <span>🔴 定休日・臨時休業</span>
                     <span>🟡 週末・祝日</span>
                     <span>🔵 平日</span>
                     <span style="color:#1976d2;">時間をタップ → 編集・削除</span>
@@ -3455,23 +3572,23 @@
                 const dateStr   = toDateStr(year, month, day);
                 const dow       = getDayOfWeek(dateStr);
                 const dayName   = dayNames[dow];
-                const isMonday  = dow === 1;
+                const closedDay  = isClosedDay(dateStr);
                 const holidayName = getHolidayName(dateStr);
                 const isWeekend = dow === 0 || dow === 5 || dow === 6 || Boolean(holidayName);
 
                 let rowBg = '';
                 let icon  = '🔵';
-                if (isMonday)       { rowBg = 'background:#fdecea;'; icon = '🔴'; }
+                if (closedDay)       { rowBg = 'background:#fdecea;'; icon = '🔴'; }
                 else if (isWeekend) { rowBg = 'background:#fffde7;'; icon = '🟡'; }
                 const holidayLabel = holidayName ? `<br><small style="color:#d97706; font-size:10px;">${holidayName}</small>` : '';
 
                 html += `<tr>
                     <td style="font-weight:bold; white-space:nowrap; ${rowBg} position:sticky; left:0; z-index:1; border-right:2px solid #dee2e6; font-size:12px;">
-                        ${icon} ${month+1}/${day}(${dayName})${holidayLabel}
+                        ${icon} ${month+1}/${day}(${dayName})${holidayLabel}${shopDayOverrides[dateStr] === "open" ? "<br><small>特別営業</small>" : ""}
                     </td>`;
 
-                if (isMonday) {
-                    html += `<td style="${rowBg} color:#c62828; font-size:11px;" colspan="${viewStaff.length}">定休日</td>`;
+                if (closedDay) {
+                    html += `<td style="${rowBg} color:#c62828; font-size:11px;" colspan="${viewStaff.length}">${shopDayLabel(dateStr)}${shifts.some(sh => sh.date === dateStr && (sh.workType || "service") === currentViewWorkType) ? "（登録済みの予定あり。シフト一覧で確認）" : ""}</td>`;
                 } else {
 
                     viewStaff.forEach(s => {
@@ -3550,6 +3667,8 @@
             if (!newStart || !newEnd) { alert('時間を入力してください'); return; }
 
             if (rawId.startsWith('new_')) {
+                const selectedDate = rawId.split('_')[1];
+                if (isClosedDay(selectedDate)) { alert(shopDayLabel(selectedDate) + 'のため、予定を追加できません。'); return; }
                 // 新規追加
                 const parts    = rawId.split('_');
                 const dateStr  = parts[1];
@@ -3655,8 +3774,7 @@
 
             for (let day = startDay; day <= endDay; day++) {
                 const dateStr = toDateStr(year, month, day);
-                const dow = getDayOfWeek(dateStr);
-                if (dow === 1) continue;
+                if (isClosedDay(dateStr)) continue;
 
                 exportStaff.forEach(s => {
                     const sh = shifts.find(sh => sh.staffId === s.id && sh.date === dateStr && (sh.workType || 'service') === currentViewWorkType);
@@ -3685,22 +3803,22 @@
                 const dateStr  = toDateStr(year, month, day);
                 const dow      = getDayOfWeek(dateStr);
                 const dayName  = dayNames[dow];
-                const isMonday  = dow === 1;
+                const closedDay  = isClosedDay(dateStr);
                 const holidayName = getHolidayName(dateStr);
                 const isWeekend = dow === 0 || dow === 5 || dow === 6 || Boolean(holidayName);
 
                 let rowClass = '';
                 let dateLabel = `${month+1}/${day}(${dayName})`;
-                if (isMonday)       rowClass = 'closed-row';
+                if (closedDay)       rowClass = 'closed-row';
                 else if (isWeekend) rowClass = 'weekend-row';
 
-                const dateMark = isMonday ? '●' : isWeekend ? '◆' : '';
+                const dateMark = closedDay ? '●' : isWeekend ? '◆' : '';
                 const holidayLabel = holidayName ? `<div class="holiday-name">${holidayName}</div>` : '';
-                const markedDateLabel = dateMark ? `${dateMark} ${dateLabel}${holidayLabel}` : `${dateLabel}${holidayLabel}`;
+                const markedDateLabel = `${dateMark ? dateMark + " " : ""}${dateLabel}${holidayLabel}${shopDayOverrides[dateStr] === "open" ? '<div class="holiday-name">特別営業</div>' : ""}`;
                 let dateTd = `<td class="date-cell">${markedDateLabel}</td>`;
 
-                if (isMonday) {
-                    rows += `<tr class="${rowClass}">${dateTd}<td colspan="${exportStaff.length}" class="closed-cell">定休日</td></tr>`;
+                if (closedDay) {
+                    rows += `<tr class="${rowClass}">${dateTd}<td colspan="${exportStaff.length}" class="closed-cell">${shopDayLabel(dateStr)}</td></tr>`;
                 } else {
                     let cells = dateTd;
                     exportStaff.forEach(s => {
@@ -3864,7 +3982,7 @@
     <div class="subtitle">${defaultHoursText}</div>
   </div>
   <div class="legend">
-    <span><b class="mark-text">●</b>定休日（月曜）</span>
+    <span><b class="mark-text">●</b>定休日・臨時休業</span>
     <span><b class="mark-text">◆</b>週末（金土日）</span>
   </div>
   <table>
@@ -3960,6 +4078,7 @@
 
         // 初期化
         loadData();
+        renderShopDaySettings();
         initYearSelect();
         
         // 現在の月を設定
